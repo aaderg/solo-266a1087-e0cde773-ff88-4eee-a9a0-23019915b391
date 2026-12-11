@@ -8,12 +8,14 @@ verify payloads byte for byte.
 """
 
 import hashlib
+import json
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "app"))
 from bencode import bencode  # noqa: E402
+import bep52  # noqa: E402
 
 PIECE_LEN = 16384
 
@@ -209,6 +211,270 @@ def bad_block_blob():
     return bytes(blob)
 
 
+# ============================================================ BEP-52 v2 corpus
+V2_PL = 16384
+
+
+def _v2_file_artifacts(data, pl=V2_PL):
+    root, _prs, layer = bep52.compute_file_merkle_bytes(data, pl)
+    nb = bep52.block_count(len(data))
+    leaves = [bep52.sha256_digest(
+        data[b * bep52.BLOCK_SIZE:
+             min((b + 1) * bep52.BLOCK_SIZE, len(data))])
+        for b in range(nb)]
+    return root, layer, leaves
+
+
+def make_v2_single(pl=V2_PL):
+    """Pure v2 single-file torrent for samples/valid/single.bin."""
+    data = single_content()
+    root, layer, _leaves = _v2_file_artifacts(data, pl)
+    return bep52.build_v2_torrent(
+        SINGLE_NAME, pl,
+        [{"path": (SINGLE_NAME,), "length": len(data),
+          "root": root, "layer": layer}])
+
+
+def make_v2_multi(pl=V2_PL, wrapped=False):
+    """Pure v2 multi-file torrent for the demo-pack payloads.
+
+    Default layout is the natural file-tree form (tree keys are the paths
+    inside the pack, matching the official reference creator on a dir).
+    With wrapped=True the tree is rooted under the torrent name, mirroring
+    the service's root-name-inclusive API paths.
+    """
+    files = []
+    for rel, n in MULTI_FILES:
+        data = multi_file_content(rel)
+        root, layer, _leaves = _v2_file_artifacts(data, pl)
+        comps = tuple(rel.split("/"))
+        if wrapped:
+            comps = (MULTI_NAME,) + comps
+        files.append({"path": comps, "length": n,
+                       "root": root, "layer": layer})
+    return bep52.build_v2_torrent(MULTI_NAME, pl, files,
+                                  announce="http://tracker.example/announce")
+
+
+def v2_proof_manifest():
+    """Deterministic X-Proof samples for every block of the good v2 corpus."""
+    manifest = {"block_size": bep52.BLOCK_SIZE, "hash": "sha256",
+                "torrents": {}}
+    targets = [
+        ("single-v2.torrent", SINGLE_NAME,
+         [(SINGLE_NAME, single_content())], V2_PL),
+        ("multi-v2.torrent", MULTI_NAME,
+         [(p, multi_file_content(p)) for p, _n in MULTI_FILES], V2_PL),
+        ("multi-v2-pl32k.torrent", MULTI_NAME,
+         [(p, multi_file_content(p)) for p, _n in MULTI_FILES], 32768),
+    ]
+    for tname, tname_root, flist, pl in targets:
+        tentry = {"piece_length": pl, "files": []}
+        for rel, data in flist:
+            root, layer, leaves = _v2_file_artifacts(data, pl)
+            blocks = []
+            for b in range(len(leaves)):
+                blen = bep52.block_length(len(data), b)
+                block = data[b * bep52.BLOCK_SIZE:
+                             b * bep52.BLOCK_SIZE + blen]
+                proof = bep52.build_proof(leaves, b)
+                blocks.append({
+                    "index": b,
+                    "offset": b * bep52.BLOCK_SIZE,
+                    "length": blen,
+                    "leaf_sha256": hashlib.sha256(block).hexdigest(),
+                    "proof_hex": proof.hex(),
+                })
+            tree_path = (tname_root,) if tname == "single-v2.torrent" \
+                else tuple(rel.split("/"))
+            tentry["files"].append({
+                "path": "/".join(tree_path),
+                "tree_path": list(tree_path),
+                "length": len(data),
+                "root": root.hex(),
+                "piece_layer_hex": layer.hex(),
+                "blocks": blocks,
+            })
+        manifest["torrents"][tname] = tentry
+    return manifest
+
+
+def bad_v2_torrents():
+    """{filename: bytes} of pure-v2 samples that must be rejected 400."""
+    out = {}
+    sdata = single_content()
+    sroot, slayer, sleaves = _v2_file_artifacts(sdata, V2_PL)
+
+    def info(**kw):
+        return bencode(dict(kw))
+
+    # 1. piece length below 16 KiB / not a power of two
+    out["v2_pl_too_small.torrent"] = bencode({
+        b"info": {b"name": b"f.bin", b"meta version": 2,
+                  b"piece length": 8192,
+                  b"file tree": {b"f.bin": {b"": {b"length": 100}}}},
+        b"piece layers": {}})
+    out["v2_pl_not_power2.torrent"] = bencode({
+        b"info": {b"name": b"f.bin", b"meta version": 2,
+                  b"piece length": 20000,
+                  b"file tree": {b"f.bin": {b"": {b"length": 100}}}},
+        b"piece layers": {}})
+    out["v2_meta_version_bad.torrent"] = bencode({
+        b"info": {b"name": b"f.bin", b"meta version": 3,
+                  b"piece length": V2_PL,
+                  b"file tree": {b"f.bin": {b"": {b"length": 100}}}},
+        b"piece layers": {}})
+
+    # 2. mixing BEP-3 keys with file tree (hybrid)
+    out["v2_mixed_v1_pieces.torrent"] = bencode({
+        b"info": {b"name": SINGLE_NAME.encode(), b"meta version": 2,
+                  b"piece length": V2_PL,
+                  b"pieces": b"\x00" * 128,
+                  b"file tree": {SINGLE_NAME.encode(): {
+                      b"": {b"length": SINGLE_LEN,
+                            b"pieces root": sroot}}}},
+        b"piece layers": {sroot: slayer}})
+    out["v2_mixed_v1_length.torrent"] = bencode({
+        b"info": {b"name": b"t.bin", b"meta version": 2,
+                  b"piece length": V2_PL, b"length": 16,
+                  b"file tree": {b"t.bin": {b"": {b"length": 16}}}},
+        b"piece layers": {}})
+    out["v2_mixed_v1_files.torrent"] = bencode({
+        b"info": {b"name": b"pack", b"meta version": 2,
+                  b"piece length": V2_PL,
+                  b"files": [{b"length": 10, b"path": [b"f"]}],
+                  b"file tree": {b"f": {b"": {b"length": 10}}}},
+        b"piece layers": {}})
+
+    # 3. empty key coexisting with child entries; root itself a file
+    out["v2_empty_key_with_children.torrent"] = bencode({
+        b"info": {b"name": b"pack", b"meta version": 2,
+                  b"piece length": V2_PL,
+                  b"file tree": {b"f": {
+                      b"": {b"length": 10},
+                      b"sub": {b"": {b"length": 1}}}}},
+        b"piece layers": {}})
+    out["v2_root_is_file.torrent"] = bencode({
+        b"info": {b"name": b"pack", b"meta version": 2,
+                  b"piece length": V2_PL,
+                  b"file tree": {b"": {b"length": 10}}},
+        b"piece layers": {}})
+
+    # 4. non-positive file lengths
+    out["v2_zero_length_file.torrent"] = bencode({
+        b"info": {b"name": b"pack", b"meta version": 2,
+                  b"piece length": V2_PL,
+                  b"file tree": {b"empty": {b"": {b"length": 0}}}},
+        b"piece layers": {}})
+    out["v2_negative_length_file.torrent"] = bencode({
+        b"info": {b"name": b"pack", b"meta version": 2,
+                  b"piece length": V2_PL,
+                  b"file tree": {b"neg": {b"": {b"length": -5}}}},
+        b"piece layers": {}})
+
+    # 5. missing / wrong-typed piece layers
+    good_v2 = make_v2_single()
+    out["v2_missing_piece_layers.torrent"] = bencode({
+        b"info": {b"name": SINGLE_NAME.encode(), b"meta version": 2,
+                  b"piece length": V2_PL,
+                  b"file tree": {SINGLE_NAME.encode(): {
+                      b"": {b"length": SINGLE_LEN,
+                            b"pieces root": sroot}}}}})
+    out["v2_piece_layers_not_dict.torrent"] = bencode({
+        b"info": {b"name": SINGLE_NAME.encode(), b"meta version": 2,
+                  b"piece length": V2_PL,
+                  b"file tree": {SINGLE_NAME.encode(): {
+                      b"": {b"length": SINGLE_LEN}}}},
+        b"piece layers": b"not-a-dict"})
+
+    # 6. coverage: an entry for a file no larger than piece length
+    z = b"\x00" * 32
+    out["v2_layers_extra_small_file.torrent"] = bencode({
+        b"info": {b"name": b"pack", b"meta version": 2,
+                  b"piece length": V2_PL,
+                  b"file tree": {b"small.txt": {
+                      b"": {b"length": 100, b"pieces root": z}}}},
+        b"piece layers": {z: z}})
+
+    # 7. layer hash count wrong for the file geometry
+    short_layer = b"\x11" * (32 * 3)
+    short_key = bep52.root_from_piece_layer(short_layer, V2_PL)
+    out["v2_layers_count_mismatch.torrent"] = bencode({
+        b"info": {b"name": SINGLE_NAME.encode(), b"meta version": 2,
+                  b"piece length": V2_PL,
+                  b"file tree": {SINGLE_NAME.encode(): {
+                      b"": {b"length": SINGLE_LEN}}}},
+        b"piece layers": {short_key: short_layer}})
+
+    # 8. key does not reduce from the layer hashes
+    layer4 = b"".join(hashlib.sha256(b"layer-%d" % i).digest()
+                      for i in range(4))
+    good_key = bep52.root_from_piece_layer(layer4, V2_PL)
+    bad_key = b"\x77" * 32
+    out["v2_root_reduction_mismatch.torrent"] = bencode({
+        b"info": {b"name": SINGLE_NAME.encode(), b"meta version": 2,
+                  b"piece length": V2_PL,
+                  b"file tree": {SINGLE_NAME.encode(): {
+                      b"": {b"length": SINGLE_LEN}}}},
+        b"piece layers": {bad_key: layer4}})
+    assert good_key != bad_key
+
+    # 9. file leaf pieces root disagrees with the layer key
+    out["v2_pieces_root_mismatch.torrent"] = bencode({
+        b"info": {b"name": SINGLE_NAME.encode(), b"meta version": 2,
+                  b"piece length": V2_PL,
+                  b"file tree": {SINGLE_NAME.encode(): {
+                      b"": {b"length": SINGLE_LEN,
+                            b"pieces root": b"\x99" * 32}}}},
+        b"piece layers": {sroot: slayer}})
+
+    # 10. illegal tree paths
+    out["v2_illegal_path_dotdot.torrent"] = bencode({
+        b"info": {b"name": b"pack", b"meta version": 2,
+                  b"piece length": V2_PL,
+                  b"file tree": {b"..": {b"evil": {
+                      b"": {b"length": 10}}}}},
+        b"piece layers": {}})
+    out["v2_illegal_path_slash.torrent"] = bencode({
+        b"info": {b"name": b"pack", b"meta version": 2,
+                  b"piece length": V2_PL,
+                  b"file tree": {b"a/b": {b"": {b"length": 10}}}},
+        b"piece layers": {}})
+
+    # 11. non-canonical key order inside info ('name' before 'file tree')
+    info_body = (b"d"
+                 + _info_pair(b"name", _bstr(b"t"))
+                 + _info_pair(b"file tree",
+                              bencode({b"f": {b"": {b"length": 10}}}))
+                 + _info_pair(b"piece length", _int(V2_PL))
+                 + b"e")
+    out["v2_noncanonical_key_order.torrent"] = _raw_torrent(info_body)
+
+    # 12. truncation / trailing bytes of a good v2
+    out["v2_truncated.torrent"] = good_v2[:-24]
+    out["v2_trailing_bytes.torrent"] = good_v2 + b"TRAIL"
+    return out
+
+
+def bad_v2_blocks_and_proofs():
+    """Corrupt block + bad proof samples for the v2 block endpoint."""
+    data = single_content()
+    p0 = bytearray(data[:V2_PL])
+    p0[100] ^= 0xFF
+    p0[2000] ^= 0x01
+    _root, _layer, leaves = _v2_file_artifacts(data, V2_PL)
+    good_proof = bep52.build_proof(leaves, 0)
+    bad_proof = bytearray(good_proof)
+    bad_proof[0] ^= 0xFF  # flip first sibling byte
+    return {
+        "block0_corrupt.bin": bytes(p0),
+        "wrong_sibling_block0.proof.hex": bad_proof.hex().encode(),
+        "short_proof.hex": good_proof[:20].hex().encode(),
+        "good_block0.proof.hex": good_proof.hex().encode(),
+        "good_block0.bin": data[:V2_PL],
+    }
+
+
 # ------------------------------------------------------------------- main
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
@@ -217,7 +483,11 @@ def main(argv=None):
     valid = os.path.join(out_dir, "valid")
     badt = os.path.join(out_dir, "bad_torrents")
     badp = os.path.join(out_dir, "bad_pieces")
-    for d in (valid, badt, badp):
+    v2dir = os.path.join(valid, "v2")
+    v2proofs = os.path.join(v2dir, "proofs")
+    badv2 = os.path.join(out_dir, "bad_v2")
+    badv2blocks = os.path.join(badv2, "blocks")
+    for d in (valid, badt, badp, v2dir, v2proofs, badv2, badv2blocks):
         os.makedirs(d, exist_ok=True)
 
     single_t = make_single_torrent()
@@ -235,6 +505,32 @@ def main(argv=None):
     for name, data in bad_pieces().items():
         _w(os.path.join(badp, name), data)
     _w(os.path.join(badp, "multi_blob_badblocks.bin"), bad_block_blob())
+
+    # --- BEP-52 pure v2 good corpus + proof samples ---
+    _w(os.path.join(v2dir, "single-v2.torrent"), make_v2_single(V2_PL))
+    _w(os.path.join(v2dir, "multi-v2.torrent"), make_v2_multi(V2_PL))
+    _w(os.path.join(v2dir, "multi-v2-pl32k.torrent"), make_v2_multi(32768))
+    _w(os.path.join(v2dir, "multi-v2-wrapped.torrent"),
+       make_v2_multi(V2_PL, wrapped=True))
+    manifest = v2_proof_manifest()
+    _w(os.path.join(v2proofs, "manifest.json"),
+       json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8"))
+    # one X-Proof header file per block, named for curl/replay use
+    for tname, tentry in manifest["torrents"].items():
+        stem = tname.replace(".torrent", "")
+        for fentry in tentry["files"]:
+            safe = fentry["path"].replace("/", "__")
+            for blk in fentry["blocks"]:
+                pf = os.path.join(
+                    v2proofs, "%s__%s__block%d.X-Proof"
+                    % (stem, safe, blk["index"]))
+                _w(pf, blk["proof_hex"].encode("ascii"))
+
+    # --- bad v2 torrents + bad proof/block samples ---
+    for name, data in bad_v2_torrents().items():
+        _w(os.path.join(badv2, name), data)
+    for name, data in bad_v2_blocks_and_proofs().items():
+        _w(os.path.join(badv2blocks, name), data)
 
     print("samples written to %s" % os.path.abspath(out_dir))
 

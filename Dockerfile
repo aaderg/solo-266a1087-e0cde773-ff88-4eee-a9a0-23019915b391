@@ -4,6 +4,10 @@ FROM python:3.11-slim
 WORKDIR /app
 COPY app/ /app/
 
+# Ensure the non-root runtime user can traverse/read the copied sources even
+# when the build context carried restrictive directory modes.
+RUN chmod -R a+rX /app
+
 RUN useradd --system --uid 10001 seedbox \
     && mkdir -p /data \
     && chown -R seedbox:seedbox /data
